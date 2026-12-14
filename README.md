@@ -1,7 +1,7 @@
 # Household Finance
 
 A private, offline finance tracker for the household: checking & savings, cash, 401(k)s, stocks, loans,
-goals and a debt payoff planner.
+monthly income and bills (with a month-by-month budget), goals and a debt payoff planner.
 
 **No data is in this repository.** Every number you enter is encrypted with your PIN
 (AES-256-GCM, key from PBKDF2) and stored only in your phone's browser storage. The app never sends data anywhere.

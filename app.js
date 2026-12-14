@@ -1,5 +1,8 @@
 import * as store from './storage.js';
-import { amortize, simulateDebts, payoffVsKeep, projectTarget, addMonths } from './calc.js';
+import {
+  amortize, simulateDebts, payoffVsKeep, projectTarget, addMonths,
+  monthSummary, variableIncomeStats, incomeForMonth, monthKeyOf, shiftMonthKey,
+} from './calc.js';
 import { lineChart } from './charts.js';
 
 // ---------------------------------------------------------------- constants
@@ -73,8 +76,17 @@ function toast(msg) {
   toast.timer = setTimeout(() => t.classList.remove('show'), 2200);
 }
 
+let persistTimer = null;
 async function persist() {
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  if (!store.isUnlocked() || !data) return;
   await store.save(data);
+}
+/** Save shortly after typing stops. lockApp() flushes anything still pending. */
+function persistSoon(ms = 500) {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(persist, ms);
 }
 
 // ---------------------------------------------------------------- data model
@@ -91,6 +103,9 @@ function newData(names) {
       lastBackup: null,
     },
     accounts: [],
+    incomes: [],
+    bills: [],
+    months: {},
     checkins: [],
     goals: [],
     milestones: [],
@@ -145,6 +160,40 @@ function loanList() {
     .filter((l) => l.balance > 0);
 }
 
+
+// ---------------------------------------------------------------- budget helpers
+
+/** Loans with a balance as of the end of a month (latest check-in on or before then), with their payment. */
+function loanPaymentsFor(monthKey) {
+  const cs = sortedCheckins();
+  const end = `${monthKey}-31`;
+  let idx = -1;
+  for (let i = 0; i < cs.length; i++) if (cs[i].date <= end) idx = i;
+  if (idx < 0) idx = cs.length - 1;
+  return data.accounts
+    .filter((a) => a.type === 'loan' && a.loan?.payment > 0)
+    .filter((a) => (idx >= 0 ? valueAt(cs, idx, a.id) : 0) > 0)
+    .map((a) => ({ id: a.id, name: a.name, payment: a.loan.payment }));
+}
+
+function budgetFor(monthKey, months = data.months) {
+  return monthSummary({ incomes: data.incomes, bills: data.bills, loanPayments: loanPaymentsFor(monthKey), monthKey, months });
+}
+
+/** Typical monthly spending: usual bills + current loan payments (falls back to the old single number). */
+function monthlyOutflow() {
+  const bills = data.bills.reduce((t, b) => t + (b.amount || 0), 0);
+  const loansPay = loanList().reduce((t, l) => t + (l.payment || 0), 0);
+  if (!data.bills.length && !(data.settings.monthlyExpenses > 0)) return loansPay;
+  return data.bills.length ? bills + loansPay : data.settings.monthlyExpenses;
+}
+
+const monthName = (key, long = true) => {
+  const [y, m] = key.split('-').map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString(undefined, long ? { month: 'long', year: 'numeric' } : { month: 'short', year: '2-digit' });
+};
+const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][((n % 100) - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
+
 function goalSeries(goal) {
   const cs = sortedCheckins();
   return cs.map((c, i) => ({ t: parseDate(c.date).getTime(), v: goalValue(goal, cs, i) }));
@@ -160,6 +209,7 @@ function goalValue(goal, cs, i) {
 const TABS = [
   ['dashboard', 'Home', '<path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/>'],
   ['checkin', 'Check-in', '<path d="M5 12l4 4 10-10" stroke-width="2.4"/>'],
+  ['budget', 'Budget', '<path d="M4 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a1 1 0 0 1-1-1V7z"/><path d="M4 7l11-3v3"/><circle cx="16" cy="13.5" r="1.3" fill="currentColor"/>'],
   ['debts', 'Debts', '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18"/>'],
   ['goals', 'Goals', '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor"/>'],
   ['settings', 'Settings', '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>'],
@@ -184,7 +234,7 @@ function go(r) {
 function render() {
   if (!store.isUnlocked()) return;
   renderNav();
-  const views = { dashboard: viewDashboard, checkin: viewCheckin, debts: viewDebts, goals: viewGoals, settings: viewSettings };
+  const views = { dashboard: viewDashboard, checkin: viewCheckin, budget: viewBudget, debts: viewDebts, goals: viewGoals, settings: viewSettings };
   const v = views[route]();
   app.innerHTML = v.html;
   v.after?.();
@@ -244,6 +294,20 @@ function migrate() {
   data.milestones ||= [];
   data.goals ||= [];
   data.settings.autoLockMin ??= 2;
+  data.months ||= {};
+  data.bills ||= [];
+  if (!data.incomes) {
+    data.incomes = [
+      { id: uid(), name: `${data.settings.names.me}'s paycheck`, owner: 'me', kind: 'fixed', amount: 0 },
+      { id: uid(), name: `${data.settings.names.wife}'s substitute teaching`, owner: 'wife', kind: 'variable', amount: 0 },
+    ];
+    if (!data.bills.length && data.settings.monthlyExpenses > 0) {
+      // Old single "monthly expenses" number included loan payments; keep the rest as one bill.
+      const loanPay = data.accounts.filter((a) => a.type === 'loan' && !a.archived).reduce((t, a) => t + (a.loan?.payment || 0), 0);
+      const rest = Math.max(0, data.settings.monthlyExpenses - loanPay);
+      if (rest > 0) data.bills.push({ id: uid(), name: 'Monthly spending (estimate)', amount: rest, dueDay: null });
+    }
+  }
 }
 
 function showSetup(step = 1) {
@@ -307,9 +371,17 @@ function showSetup(step = 1) {
         <button type="button" class="btn" id="addLoan">+ Add another loan</button>
       </div>
       <div class="card stack">
-        <h2>Monthly living expenses</h2>
-        <p class="muted small">Rough total you spend each month, including loan payments. Used to size your emergency fund. Optional.</p>
-        ${moneyInput('expenses', '', 'placeholder="$0"')}
+        <h2>Monthly take-home pay</h2>
+        <p class="muted small">What lands in your bank account each month, after taxes and deductions.</p>
+        <label class="row-field"><span>${esc(me)}'s paycheck</span>${moneyInput('incMe', '', 'placeholder="$0"')}</label>
+        <label class="row-field"><span>${esc(wife)}'s substitute teaching <span class="muted small">(a typical month)</span></span>${moneyInput('incWife', '', 'placeholder="$0"')}</label>
+        <p class="muted small">${esc(wife)}'s pay changes month to month. You'll enter the real amount each month on the Budget tab.</p>
+      </div>
+      <div class="card stack">
+        <h2>Monthly bills</h2>
+        <p class="muted small">Fill in what applies and leave the rest blank. Don't include loan payments; they're counted from your loans above.</p>
+        <div id="billRows">${SETUP_BILLS.map((b) => setupBillRow(b)).join('')}</div>
+        <button type="button" class="btn" id="addBill">+ Add another bill</button>
       </div>
       <p class="error" role="alert"></p>
       <button class="btn primary">Create my tracker</button>
@@ -320,6 +392,8 @@ function showSetup(step = 1) {
   document.getElementById('addLoan').onclick = () =>
     document.getElementById('loanRows').insertAdjacentHTML('beforeend', setupLoanRow(n++, ''));
   document.getElementById('back').onclick = () => showSetup(1);
+  document.getElementById('addBill').onclick = () =>
+    document.getElementById('billRows').insertAdjacentHTML('beforeend', setupBillRow(''));
   const f = document.getElementById('s2');
   f.onsubmit = async (e) => {
     e.preventDefault();
@@ -327,9 +401,17 @@ function showSetup(step = 1) {
     btn.disabled = true;
     btn.textContent = 'Encrypting…';
     data = newData(setupDraft.names);
-    data.settings.monthlyExpenses = num(f.expenses.value);
+    data.incomes = [
+      { id: uid(), name: `${setupDraft.names.me}'s paycheck`, owner: 'me', kind: 'fixed', amount: num(f.incMe.value) },
+      { id: uid(), name: `${setupDraft.names.wife}'s substitute teaching`, owner: 'wife', kind: 'variable', amount: num(f.incWife.value) },
+    ];
+    f.querySelectorAll('.bill-setup').forEach((r) => {
+      const name = r.querySelector('.name').value.trim();
+      const amount = num(r.querySelector('[name=billAmt]').value);
+      if (amount > 0) data.bills.push({ id: uid(), name: name || 'Bill', amount, dueDay: null });
+    });
     const balances = {};
-    f.querySelectorAll('.row-field').forEach((r) => {
+    f.querySelectorAll('[data-row]').forEach((r) => {
       const acc = { id: uid(), name: r.querySelector('.name').value.trim() || TYPES[r.dataset.type].label, type: r.dataset.type, owner: r.dataset.owner };
       data.accounts.push(acc);
       balances[acc.id] = num(f[`bal${r.dataset.row}`].value);
@@ -353,6 +435,14 @@ function showSetup(step = 1) {
     go('dashboard');
     toast('All set. Your data is encrypted on this phone.');
   };
+}
+
+const SETUP_BILLS = ['Rent / mortgage', 'Electric', 'Water & trash', 'Internet', 'Phones', 'Car insurance', 'Groceries', 'Gas', 'Subscriptions'];
+function setupBillRow(name) {
+  return `<div class="row-field bill-setup">
+    <input class="name" value="${esc(name)}" placeholder="Bill name" aria-label="Bill name">
+    ${moneyInput('billAmt', '', 'placeholder="$0" aria-label="Amount"')}
+  </div>`;
 }
 
 function setupLoanRow(i, name) {
@@ -388,7 +478,10 @@ function viewDashboard() {
 
   const ls = loanList();
   const debtSim = ls.length ? simulateDebts(ls, 0, 'minimum') : null;
-  const efMonths = s.monthlyExpenses > 0 ? (cur.bank + cur.cash) / s.monthlyExpenses : null;
+  const outflow = monthlyOutflow();
+  const efMonths = outflow > 0 ? (cur.bank + cur.cash) / outflow : null;
+  const nowKey = monthKeyOf(new Date());
+  const B = budgetFor(nowKey);
   const months = n > 1 ? (parseDate(last.date) - parseDate(cs[0].date)) / (DAY * 30.44) : 0;
   const pace = months >= 0.9 ? (cur.net - totalsAt(cs, 0).net) / months : null;
 
@@ -435,8 +528,17 @@ function viewDashboard() {
       ${card('Loans owed', cur.loan, delta('loan', true), ls.length ? `${ls.length} loan${ls.length > 1 ? 's' : ''}` : 'Debt-free', 'loan')}
     </section>
 
+    <button class="card month-card" data-route="budget">
+      <div class="row-between"><span class="muted">${monthName(nowKey, true).split(' ')[0]} budget${B.estimated ? ' <span class="tag">Estimated</span>' : ''}</span><span class="link small">Budget →</span></div>
+      <div class="month-grid">
+        <div><span class="muted small">Income</span><b>${money(B.incomeTotal)}</b></div>
+        <div><span class="muted small">Spending</span><b>${money(B.spending)}</b></div>
+        <div><span class="muted small">Left over</span><b class="${B.leftOver < 0 ? 'bad' : 'ok'}">${money(B.leftOver)}</b></div>
+      </div>
+    </button>
+
     <section class="kpis card">
-      <div><span class="muted small">Emergency fund</span><b>${efMonths == null ? '<button class="link small" data-route="settings">Set expenses</button>' : `${efMonths.toFixed(1)} months`}</b>
+      <div><span class="muted small">Emergency fund</span><b>${efMonths == null ? '<button class="link small" data-route="budget">Add bills</button>' : `${efMonths.toFixed(1)} months`}</b>
         ${efMonths != null ? `<span class="small ${efMonths >= s.efMonths ? 'ok' : 'warn'}">${efMonths >= s.efMonths ? '✓ at goal' : `goal ${s.efMonths} mo`}</span>` : ''}</div>
       <div><span class="muted small">Debt-free</span><b>${debtSim ? (debtSim.feasible ? fmtMonth(addMonths(new Date(), debtSim.months)) : 'Check payments') : '✓ Now'}</b>
         ${debtSim?.feasible ? `<span class="small muted">at current payments</span>` : ''}</div>
@@ -650,6 +752,343 @@ function showCheckinSummary(checkinId) {
     <div class="dialog-actions"><button class="btn primary" value="ok">Done</button></div>`).then(() => go('dashboard'));
 }
 
+
+// ---------------------------------------------------------------- budget
+
+let budgetMonth = monthKeyOf(new Date());
+let budgetTable = false;
+
+function viewBudget() {
+  const key = budgetMonth;
+  const thisMonth = monthKeyOf(new Date());
+  const loansNow = loanPaymentsFor(key);
+  const S0 = budgetFor(key);
+  const dueSoon =
+    key === thisMonth
+      ? data.bills.filter((b) => b.dueDay && b.dueDay >= new Date().getDate()).sort((a, b) => a.dueDay - b.dueDay).slice(0, 4)
+      : [];
+
+  const incomeRow = (r) => {
+    const src = r.source;
+    const st = src.kind === 'variable' ? variableIncomeStats(src.id, data.months, key) : null;
+    const usual = incomeForMonth(src, key, Object.fromEntries(Object.entries(data.months).filter(([k]) => k !== key)));
+    const hint = r.entered
+      ? `<button type="button" class="link small" data-reset-income="${src.id}">Reset to ${src.kind === 'variable' ? 'estimate' : 'usual'} (${money(usual.value)})</button>`
+      : src.kind === 'variable'
+        ? `<span class="muted small">${st.count ? `Estimate: her ${st.count}-month average` : 'Estimate: typical month'}. Enter the real amount when you know it.</span>`
+        : '<span class="muted small">Usual amount. Change it if this month was different.</span>';
+    return `<div class="budget-row">
+      <label class="row-field"><span>${esc(src.name)}${src.kind === 'variable' ? ' <span class="tag">varies</span>' : ''}</span>
+        ${moneyInput(`inc_${src.id}`, r.entered ? r.value : '', `placeholder="${money(usual.value)}" data-income="${src.id}"`)}</label>
+      ${hint}
+      ${st?.count ? `<div class="muted small">Recent months: avg ${money(st.avg)} · low ${money(st.low)} · high ${money(st.high)}</div>` : ''}
+    </div>`;
+  };
+
+  return {
+    html: `
+    <header class="page-head"><h1>Budget</h1></header>
+    <div class="month-switch card">
+      <button class="icon-btn" id="mPrev" aria-label="Previous month">‹</button>
+      <b>${monthName(key)}</b>
+      <button class="icon-btn" id="mNext" aria-label="Next month" ${key >= shiftMonthKey(thisMonth, 1) ? 'disabled' : ''}>›</button>
+    </div>
+    ${key !== thisMonth ? `<button class="link small pad" id="mToday">Back to this month</button>` : ''}
+
+    <section class="card hero" id="bSummary"></section>
+    <section class="card" id="bUpdates"></section>
+
+    <section class="card stack">
+      <div class="row-between"><h2>Income <span class="muted small">(take-home)</span></h2><button class="link small" id="addIncome">+ Source</button></div>
+      ${S0.incomeRows.map(incomeRow).join('')}
+      <button class="link small" id="editIncomes">Edit income sources</button>
+    </section>
+
+    <section class="card stack">
+      <div class="row-between"><h2>Bills</h2><button class="link small" id="addBill">+ Bill</button></div>
+      ${dueSoon.length ? `<div class="small muted">Coming up: ${dueSoon.map((b) => `${esc(b.name)} (${ordinal(b.dueDay)})`).join(' · ')}</div>` : ''}
+      ${data.bills.length ? '' : '<p class="muted small">No bills yet. Add rent, utilities, phones, groceries and so on.</p>'}
+      ${S0.billRows
+        .map(
+          (r) => `<div class="budget-row">
+          <div class="row-field">
+            <button type="button" class="link bill-name" data-edit-bill="${r.bill.id}">${esc(r.bill.name)}${r.bill.dueDay ? ` <span class="muted small">· ${ordinal(r.bill.dueDay)}</span>` : ''}</button>
+            ${moneyInput(`bill_${r.bill.id}`, r.entered ? r.value : '', `placeholder="${money(r.bill.amount)}" data-bill="${r.bill.id}"`)}
+          </div>
+          ${r.entered ? `<button type="button" class="link small" data-reset-bill="${r.bill.id}">Reset to usual (${money(r.bill.amount)})</button>` : ''}
+        </div>`,
+        )
+        .join('')}
+      ${loansNow.length ? `<h3 class="small muted">Loan payments <span class="muted">(from Debts)</span></h3>
+        ${loansNow.map((l) => `<div class="row-field static"><span>${esc(l.name)}</span><span>${money(l.payment)}</span></div>`).join('')}` : ''}
+      <p class="muted small">Tap a bill's name to change its usual amount or due day. An amount typed here only changes ${monthName(key, true)}.</p>
+    </section>
+
+    <section class="card">
+      <div class="row-between"><h2>Month by month</h2>
+        <button class="link small" id="bTableToggle">${budgetTable ? 'Show chart' : 'Show table'}</button></div>
+      <div id="bChart"></div>
+    </section>`,
+    after() {
+      const refresh = () => {
+        renderBudgetSummary(key);
+        renderBudgetChart(key);
+      };
+      refresh();
+      const rec = () => (data.months[key] ||= { income: {}, bills: {} });
+      const setVal = (kind, id, raw) => {
+        const r = rec();
+        r[kind] ||= {};
+        if (String(raw).trim() === '') delete r[kind][id];
+        else r[kind][id] = num(raw);
+        persistSoon();
+        refresh();
+      };
+      app.querySelectorAll('[data-income]').forEach((i) => i.addEventListener('input', () => setVal('income', i.dataset.income, i.value)));
+      app.querySelectorAll('[data-bill]').forEach((i) => i.addEventListener('input', () => setVal('bills', i.dataset.bill, i.value)));
+      // Re-render after leaving a field so reset links / hints appear, keeping focus on the next field.
+      app.querySelectorAll('[data-income],[data-bill]').forEach((i) =>
+        i.addEventListener('change', () =>
+          setTimeout(() => {
+            const next = document.activeElement?.name;
+            const y = window.scrollY;
+            render();
+            window.scrollTo(0, y);
+            if (next) app.querySelector(`[name="${next}"]`)?.focus({ preventScroll: true });
+          }, 0),
+        ),
+      );
+      app.querySelectorAll('[data-reset-income]').forEach((b) => (b.onclick = async () => {
+        delete rec().income?.[b.dataset.resetIncome];
+        await persist();
+        render();
+      }));
+      app.querySelectorAll('[data-reset-bill]').forEach((b) => (b.onclick = async () => {
+        delete rec().bills?.[b.dataset.resetBill];
+        await persist();
+        render();
+      }));
+      app.querySelectorAll('[data-edit-bill]').forEach((b) => (b.onclick = () => editBill(b.dataset.editBill)));
+      document.getElementById('addBill').onclick = () => editBill(null);
+      document.getElementById('addIncome').onclick = () => editIncome(null);
+      document.getElementById('editIncomes').onclick = () => chooseIncomeToEdit();
+      document.getElementById('mPrev').onclick = () => { budgetMonth = shiftMonthKey(key, -1); render(); };
+      document.getElementById('mNext').onclick = () => { budgetMonth = shiftMonthKey(key, 1); render(); };
+      document.getElementById('mToday')?.addEventListener('click', () => { budgetMonth = thisMonth; render(); });
+      document.getElementById('bTableToggle').onclick = () => { budgetTable = !budgetTable; renderBudgetChart(key); document.getElementById('bTableToggle').textContent = budgetTable ? 'Show chart' : 'Show table'; };
+    },
+  };
+}
+
+function renderBudgetSummary(key) {
+  const S = budgetFor(key);
+  const el = document.getElementById('bSummary');
+  if (!el) return;
+  el.innerHTML = `
+    <div class="row-between"><span class="muted">Left over in ${monthName(key, true).split(' ')[0]}</span>${S.estimated ? '<span class="tag">Estimated</span>' : ''}</div>
+    <div class="hero-value ${S.leftOver < 0 ? 'bad' : ''}">${S.leftOver < 0 ? '−' : ''}${money(Math.abs(S.leftOver))}</div>
+    <div class="small muted">${S.savingsRate != null ? `${Math.round(S.savingsRate * 100)}% of income ${S.leftOver < 0 ? 'overspent' : 'left after bills and loans'}` : 'Add your income to see what is left'}</div>
+    <div class="hero-split three">
+      <div><span class="muted small">Income</span><b>${money(S.incomeTotal)}</b></div>
+      <div><span class="muted small">Bills</span><b>${money(S.billsTotal)}</b></div>
+      <div><span class="muted small">Loans</span><b>${money(S.loansTotal)}</b></div>
+    </div>`;
+  renderBudgetUpdates(key, S);
+}
+
+function renderBudgetUpdates(key, S) {
+  const el = document.getElementById('bUpdates');
+  if (!el) return;
+  const items = [];
+  const add = (tone, html) => items.push(`<li class="upd t-${tone}"><span class="uicon" aria-hidden="true">${{ good: '✓', warn: '!', info: 'i' }[tone]}</span><div>${html}</div></li>`);
+  const prevKey = shiftMonthKey(key, -1);
+  const P = budgetFor(prevKey);
+  const withoutThis = Object.fromEntries(Object.entries(data.months).filter(([k]) => k !== key));
+  const U = budgetFor(key, withoutThis);
+
+  for (const r of S.incomeRows) {
+    if (r.source.kind !== 'variable') continue;
+    if (r.isEstimate) {
+      add('info', `<b>${esc(r.source.name)}</b> for ${monthName(key, true).split(' ')[0]} is an estimate (${money(r.value)}). Enter the real amount when you know it and everything here updates.`);
+      continue;
+    }
+    const st = variableIncomeStats(r.source.id, data.months, key);
+    if (!st.count) continue;
+    const d = r.value - st.avg;
+    if (Math.abs(d) < 1) add('info', `<b>${esc(r.source.name)}</b> matched the recent average of ${money(st.avg)}.`);
+    else
+      add(d > 0 ? 'good' : 'warn', `<b>${esc(r.source.name)}</b>: ${money(r.value)}, which is ${money(Math.abs(d))} ${d > 0 ? 'above' : 'below'} the recent average of ${money(st.avg)}. That's ${money(Math.abs(d))} ${d > 0 ? 'more' : 'less'} left over than a typical month.`);
+  }
+  for (const r of S.incomeRows) {
+    if (r.source.kind === 'variable' || !r.entered) continue;
+    const d = r.value - (r.source.amount || 0);
+    if (Math.abs(d) >= 1) add(d > 0 ? 'good' : 'warn', `<b>${esc(r.source.name)}</b> is ${money(Math.abs(d))} ${d > 0 ? 'more' : 'less'} than usual this month.`);
+  }
+  const billDiff = S.billsTotal - U.billsTotal;
+  if (Math.abs(billDiff) >= 1)
+    add(billDiff > 0 ? 'warn' : 'good', `Bills are ${money(Math.abs(billDiff))} ${billDiff > 0 ? 'higher' : 'lower'} than usual this month.`);
+
+  const freed = loanPaymentsFor(prevKey).filter((l) => !loanPaymentsFor(key).some((x) => x.id === l.id));
+  for (const l of freed) add('good', `<b>${esc(l.name)}</b> is paid off, so ${money(l.payment)}/mo is freed up. 🎉`);
+
+  if (P.incomeTotal > 0) {
+    const d = S.leftOver - P.leftOver;
+    if (Math.abs(d) >= 1) add(d > 0 ? 'good' : 'info', `Left over is ${money(Math.abs(d))} ${d > 0 ? 'more' : 'less'} than ${monthName(prevKey, true).split(' ')[0]} (${money(P.leftOver)}).`);
+  }
+
+  const cs = sortedCheckins();
+  const t = totalsAt(cs, cs.length - 1);
+  const outflow = monthlyOutflow();
+  const efMonths = outflow > 0 ? (t.bank + t.cash) / outflow : null;
+  let action = '';
+  if (S.incomeTotal <= 0) {
+    add('info', 'Enter your take-home pay above to see what is left each month.');
+  } else if (S.leftOver < 0) {
+    const short = -S.leftOver;
+    add('warn', `You're short <b>${money(short)}</b> this month, so it will come out of savings.${efMonths != null ? ` That leaves about ${Math.max(0, (t.bank + t.cash - short) / outflow).toFixed(1)} months of emergency fund.` : ''}`);
+  } else if (S.leftOver > 0) {
+    const efGoal = data.settings.efMonths;
+    if (efMonths != null && efMonths < efGoal) {
+      const need = efGoal * outflow - (t.bank + t.cash);
+      add('info', `Your emergency fund covers ${efMonths.toFixed(1)} of ${efGoal} months. Saving the ${money(S.leftOver)} gets you ${money(Math.min(need, S.leftOver))} closer${need > S.leftOver ? ` (${money(need)} to go)` : ', which reaches the goal'}.`);
+    }
+    const ls = loanList();
+    if (ls.length) {
+      const extra = Math.max(25, Math.floor(S.leftOver / 2 / 25) * 25);
+      const base = simulateDebts(ls, 0, 'minimum');
+      const plan = simulateDebts(ls, extra, 'avalanche');
+      if (base.feasible && plan.feasible && base.months > plan.months) {
+        add('good', `If you put ${money(extra)}/mo (about half of what's left) toward debt, you'd be debt-free <b>${monthsText(base.months - plan.months)} sooner</b> and save <b>${money(base.totalInterest - plan.totalInterest)}</b> in interest.`);
+        action = `<button class="btn small" id="toDebts" data-extra="${extra}">Plan ${money(extra)}/mo in Debts →</button>`;
+      }
+    } else {
+      add('good', `${money(S.leftOver)} left over. Saving it all would add ${money(S.leftOver * 12)} a year.`);
+    }
+  }
+  el.innerHTML = `<h2>Updates</h2><ul class="updates">${items.join('')}</ul>${action}`;
+  document.getElementById('toDebts')?.addEventListener('click', (e) => {
+    viewDebts.extra = Number(e.currentTarget.dataset.extra);
+    go('debts');
+  });
+}
+
+function budgetMonthsRange(key) {
+  const keys = Object.keys(data.months).filter((k) => Object.keys(data.months[k].income || {}).length || Object.keys(data.months[k].bills || {}).length);
+  const first = [...keys, key].sort()[0];
+  const out = [];
+  for (let k = first; k <= key && out.length < 60; k = shiftMonthKey(k, 1)) out.push(k);
+  return out.slice(-12);
+}
+
+function renderBudgetChart(key) {
+  const host = document.getElementById('bChart');
+  if (!host) return;
+  const ks = budgetMonthsRange(key);
+  const rows = ks.map((k) => ({ k, s: budgetFor(k) }));
+  if (budgetTable) {
+    host.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Month</th><th>Income</th><th>Spending</th><th>Left over</th></tr></thead><tbody>
+      ${rows.map(({ k, s }) => `<tr><td>${monthName(k, false)}${s.estimated ? '*' : ''}</td><td>${money(s.incomeTotal)}</td><td>${money(s.spending)}</td><td class="${s.leftOver < 0 ? 'bad' : ''}"><b>${money(s.leftOver)}</b></td></tr>`).reverse().join('')}
+      </tbody></table></div>${rows.some((r) => r.s.estimated) ? '<p class="muted small">* includes estimated income</p>' : ''}`;
+    return;
+  }
+  if (rows.length < 2) {
+    host.innerHTML = '<p class="muted small chart-empty">The chart appears once you have two months of income entered. Use ‹ to fill in last month.</p>';
+    return;
+  }
+  lineChart(host, {
+    dates: ks.map((k) => {
+      const [y, m] = k.split('-').map(Number);
+      return new Date(y, m - 1, 1);
+    }),
+    series: [
+      { name: 'Income', color: 'var(--series-1)', values: rows.map((r) => r.s.incomeTotal) },
+      { name: 'Spending', color: 'var(--series-2)', values: rows.map((r) => r.s.spending) },
+      { name: 'Left over', color: 'var(--series-3)', values: rows.map((r) => r.s.leftOver) },
+    ],
+    format: (v) => money(v),
+    height: 220,
+  });
+}
+
+function editBill(id) {
+  const b = id ? data.bills.find((x) => x.id === id) : { name: '', amount: '', dueDay: '' };
+  openDialog(
+    `<h2>${id ? 'Edit bill' : 'New bill'}</h2>
+    <div class="stack">
+      <label>Name <input name="name" value="${esc(b.name)}" required placeholder="e.g. Electric"></label>
+      <label>Usual monthly amount ${moneyInput('amount', b.amount)}</label>
+      <label>Due day of month (optional) <input name="dueDay" inputmode="numeric" value="${b.dueDay || ''}" placeholder="e.g. 15"></label>
+      <p class="muted small">For a bill that changes, enter a typical amount. You can type the real amount for any month on the Budget tab.</p>
+    </div>
+    <div class="dialog-actions">
+      ${id ? '<button class="btn danger" value="delete" formnovalidate>Delete</button>' : ''}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="save">Save</button>
+    </div>`,
+  ).then(async (res) => {
+    if (!res || res.action === 'cancel') return;
+    if (res.action === 'delete') {
+      if (!(await confirmBox(`Delete the bill "${b.name}"?`))) return;
+      data.bills = data.bills.filter((x) => x !== b);
+      for (const m of Object.values(data.months)) delete m.bills?.[id];
+    } else {
+      const f = res.form;
+      const day = Math.round(num(f.dueDay.value));
+      Object.assign(b, { name: f.name.value.trim() || 'Bill', amount: num(f.amount.value), dueDay: day >= 1 && day <= 31 ? day : null });
+      if (!id) data.bills.push({ id: uid(), ...b });
+    }
+    await persist();
+    render();
+  });
+}
+
+function editIncome(id) {
+  const src = id ? data.incomes.find((x) => x.id === id) : { name: '', owner: 'joint', kind: 'fixed', amount: '' };
+  openDialog(
+    `<h2>${id ? 'Edit income source' : 'New income source'}</h2>
+    <div class="stack">
+      <label>Name <input name="name" value="${esc(src.name)}" required placeholder="e.g. Side job"></label>
+      <label>Whose <select name="owner">
+        <option value="me" ${src.owner === 'me' ? 'selected' : ''}>${esc(data.settings.names.me)}</option>
+        <option value="wife" ${src.owner === 'wife' ? 'selected' : ''}>${esc(data.settings.names.wife)}</option>
+        <option value="joint" ${src.owner === 'joint' ? 'selected' : ''}>Joint / other</option>
+      </select></label>
+      <label>Pay is <select name="kind">
+        <option value="fixed" ${src.kind === 'fixed' ? 'selected' : ''}>The same every month</option>
+        <option value="variable" ${src.kind === 'variable' ? 'selected' : ''}>Different every month</option>
+      </select></label>
+      <label>Usual / typical monthly take-home ${moneyInput('amount', src.amount)}</label>
+      <p class="muted small">For pay that varies, this is used until a few months are entered. After that, the app estimates from the recent average.</p>
+    </div>
+    <div class="dialog-actions">
+      ${id ? '<button class="btn danger" value="delete" formnovalidate>Delete</button>' : ''}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="save">Save</button>
+    </div>`,
+  ).then(async (res) => {
+    if (!res || res.action === 'cancel') return;
+    if (res.action === 'delete') {
+      if (!(await confirmBox(`Delete "${src.name}" and its monthly history?`))) return;
+      data.incomes = data.incomes.filter((x) => x !== src);
+      for (const m of Object.values(data.months)) delete m.income?.[id];
+    } else {
+      const f = res.form;
+      Object.assign(src, { name: f.name.value.trim() || 'Income', owner: f.owner.value, kind: f.kind.value, amount: num(f.amount.value) });
+      if (!id) data.incomes.push({ id: uid(), ...src });
+    }
+    await persist();
+    render();
+  });
+}
+
+async function chooseIncomeToEdit() {
+  if (data.incomes.length === 1) return editIncome(data.incomes[0].id);
+  const res = await openDialog(`<h2>Edit which source?</h2>
+    <div class="stack">${data.incomes.map((s) => `<button class="btn" value="${s.id}">${esc(s.name)}</button>`).join('')}</div>
+    <div class="dialog-actions"><button class="btn" value="cancel">Cancel</button></div>`);
+  if (res && res.action !== 'cancel') editIncome(res.action);
+}
+
 // ---------------------------------------------------------------- debts
 
 function viewDebts() {
@@ -785,7 +1224,7 @@ function viewDebts() {
               <label class="small">Insurance now (full)/mo ${moneyInput('insFull', L.insFull || '', 'placeholder="$0"')}</label>
               <label class="small">Liability-only quote/mo ${moneyInput('insLiability', L.insLiability || '', 'placeholder="$0"')}</label>
               <label class="small">Cash available ${moneyInput('cash', Math.round(cur.bank + cur.cash))}</label>
-              <label class="small">Monthly expenses ${moneyInput('expenses', data.settings.monthlyExpenses || '', 'placeholder="$0"')}</label>
+              <label class="small">Monthly expenses ${moneyInput('expenses', Math.round(monthlyOutflow()) || '', 'placeholder="$0"')}</label>
               <label class="small">Emergency fund (months) <input name="efMonths" inputmode="decimal" value="${data.settings.efMonths}"></label>
               <label class="small">Savings APY % <input name="apy" inputmode="decimal" value="${data.settings.savingsApy}"></label>
             </div>`;
@@ -795,8 +1234,7 @@ function viewDebts() {
           const l = ls.find((x) => x.id === pf.loan.value);
           // remember insurance quotes & vehicle value on the loan
           Object.assign(l.acc.loan, { insFull: g('insFull'), insLiability: g('insLiability'), collateral: g('collateral') || null });
-          clearTimeout(calc.t);
-          calc.t = setTimeout(persist, 600);
+          persistSoon(600);
           const r = payoffVsKeep({
             balance: g('balance'), apr: g('apr'), payment: g('payment'),
             insFull: g('insFull'), insLiability: g('insLiability'), cash: g('cash'),
@@ -882,8 +1320,9 @@ function viewGoals() {
   const s = data.settings;
   const bankCash = data.accounts.filter((a) => a.type === 'bank' || a.type === 'cash').map((a) => a.id);
   const suggestions = [];
-  if (s.monthlyExpenses > 0 && !data.goals.some((g) => g.preset === 'ef'))
-    suggestions.push(['ef', `Emergency fund (${s.efMonths} months · ${money(s.monthlyExpenses * s.efMonths)})`]);
+  const outflow = monthlyOutflow();
+  if (outflow > 0 && !data.goals.some((g) => g.preset === 'ef'))
+    suggestions.push(['ef', `Emergency fund (${s.efMonths} months · ${money(outflow * s.efMonths)})`]);
   for (const l of loans()) if (!data.goals.some((g) => g.kind === 'payoff' && g.accountIds[0] === l.id)) suggestions.push([`pay:${l.id}`, `Pay off ${l.name}`]);
 
   return {
@@ -899,7 +1338,7 @@ function viewGoals() {
         (b) =>
           (b.onclick = async () => {
             const k = b.dataset.sugg;
-            if (k === 'ef') data.goals.push({ id: uid(), preset: 'ef', name: 'Emergency fund', kind: 'amount', accountIds: bankCash, target: s.monthlyExpenses * s.efMonths, targetDate: '' });
+            if (k === 'ef') data.goals.push({ id: uid(), preset: 'ef', name: 'Emergency fund', kind: 'amount', accountIds: bankCash, target: Math.round(outflow * s.efMonths), targetDate: '' });
             else {
               const l = data.accounts.find((a) => a.id === k.slice(4));
               data.goals.push({ id: uid(), name: `Pay off ${l.name}`, kind: 'payoff', accountIds: [l.id], target: 0, targetDate: '' });
@@ -995,7 +1434,7 @@ function viewSettings() {
       <div class="grid2">
         <label class="small">Your name <input name="me" value="${esc(s.names.me)}"></label>
         <label class="small">Wife's name <input name="wife" value="${esc(s.names.wife)}"></label>
-        <label class="small">Monthly expenses ${moneyInput('monthlyExpenses', s.monthlyExpenses || '', 'placeholder="$0"')}</label>
+        <div class="small muted">Monthly spending<br><b class="plain">${money(monthlyOutflow())}</b> <button type="button" class="link small" data-route="budget">from bills + loans →</button></div>
         <label class="small">Emergency fund goal (months) <input name="efMonths" inputmode="decimal" value="${s.efMonths}"></label>
         <label class="small">Savings account APY % <input name="savingsApy" inputmode="decimal" value="${s.savingsApy}"></label>
         <label class="small">Auto-lock after <select name="autoLockMin">
@@ -1031,7 +1470,6 @@ function viewSettings() {
       p.addEventListener('change', async () => {
         Object.assign(s, {
           names: { me: p.me.value.trim() || 'Me', wife: p.wife.value.trim() || 'Wife' },
-          monthlyExpenses: num(p.monthlyExpenses.value),
           efMonths: num(p.efMonths.value) || 3,
           savingsApy: num(p.savingsApy.value),
           autoLockMin: Number(p.autoLockMin.value),
@@ -1264,7 +1702,8 @@ async function confirmBox(msg, okLabel = 'Delete') {
 
 // ---------------------------------------------------------------- lock lifecycle
 
-function lockApp() {
+async function lockApp() {
+  if (persistTimer) await persist();
   store.lock();
   data = null;
   if (dialog.open) dialog.close();
@@ -1273,7 +1712,10 @@ function lockApp() {
 
 document.addEventListener('visibilitychange', () => {
   if (!store.isUnlocked()) return;
-  if (document.hidden) hiddenAt = Date.now();
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    if (persistTimer) persist();
+  }
   else if (hiddenAt && Date.now() - hiddenAt >= Math.max(5000, (data?.settings.autoLockMin ?? 2) * 60000)) lockApp();
 });
 

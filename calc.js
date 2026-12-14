@@ -209,3 +209,74 @@ export function addMonths(date, n) {
   d.setMonth(d.getMonth() + n);
   return d;
 }
+
+// ---------------------------------------------------------------- monthly budget
+
+/** Recorded per-month values for one income source, oldest first, optionally only before a month. */
+function incomeHistory(sourceId, months, beforeKey = null) {
+  return Object.keys(months || {})
+    .filter((k) => (beforeKey ? k < beforeKey : true))
+    .sort()
+    .map((k) => months[k]?.income?.[sourceId])
+    .filter((v) => v != null && isFinite(v));
+}
+
+/** Average / low / high of a source's recorded months (the most recent `n`). */
+export function variableIncomeStats(sourceId, months, beforeKey = null, n = 6) {
+  const vals = incomeHistory(sourceId, months, beforeKey).slice(-n);
+  if (!vals.length) return { count: 0, avg: null, low: null, high: null };
+  return {
+    count: vals.length,
+    avg: round2(vals.reduce((s, v) => s + v, 0) / vals.length),
+    low: Math.min(...vals),
+    high: Math.max(...vals),
+  };
+}
+
+/**
+ * Income for one source in a month. A value entered for that month always wins.
+ * Fixed income falls back to its usual amount; variable income to its recent average
+ * (or the usual amount if there's no history yet), flagged as an estimate.
+ */
+export function incomeForMonth(source, monthKey, months) {
+  const rec = months?.[monthKey]?.income?.[source.id];
+  if (rec != null) return { value: rec, isEstimate: false, entered: true };
+  if (source.kind !== 'variable') return { value: source.amount || 0, isEstimate: false, entered: false };
+  const st = variableIncomeStats(source.id, months, monthKey);
+  return { value: st.count ? st.avg : source.amount || 0, isEstimate: true, entered: false };
+}
+
+export function billForMonth(bill, monthKey, months) {
+  const rec = months?.[monthKey]?.bills?.[bill.id];
+  return rec != null ? { value: rec, entered: true } : { value: bill.amount || 0, entered: false };
+}
+
+/** Everything the Budget screen needs for one month. loanPayments: [{id, name, payment}] */
+export function monthSummary({ incomes = [], bills = [], loanPayments = [], monthKey, months = {} }) {
+  const incomeRows = incomes.map((s) => ({ source: s, ...incomeForMonth(s, monthKey, months) }));
+  const billRows = bills.map((b) => ({ bill: b, ...billForMonth(b, monthKey, months) }));
+  const incomeTotal = round2(incomeRows.reduce((s, r) => s + r.value, 0));
+  const billsTotal = round2(billRows.reduce((s, r) => s + r.value, 0));
+  const loansTotal = round2(loanPayments.reduce((s, l) => s + (l.payment || 0), 0));
+  const spending = round2(billsTotal + loansTotal);
+  const leftOver = round2(incomeTotal - spending);
+  return {
+    incomeRows,
+    billRows,
+    incomeTotal,
+    billsTotal,
+    loansTotal,
+    spending,
+    leftOver,
+    savingsRate: incomeTotal > 0 ? leftOver / incomeTotal : null,
+    estimated: incomeRows.some((r) => r.isEstimate),
+  };
+}
+
+export function monthKeyOf(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+export function shiftMonthKey(key, n) {
+  const [y, m] = key.split('-').map(Number);
+  return monthKeyOf(new Date(y, m - 1 + n, 1));
+}

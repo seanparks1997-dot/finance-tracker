@@ -103,3 +103,55 @@ test('projectTarget detects going the wrong way and paid-off debt', () => {
   assert.equal(projectTarget([{ t: 0, v: 0 }], 0).status, 'done');
   assert.equal(projectTarget(down, 0).status, 'ontrack');
 });
+
+import { incomeForMonth, monthSummary, variableIncomeStats, shiftMonthKey } from '../calc.js';
+
+const me = { id: 'me', name: 'Paycheck', kind: 'fixed', amount: 4200 };
+const wife = { id: 'w', name: 'Subbing', kind: 'variable', amount: 1500 };
+const months = {
+  '2026-09': { income: { w: 1200 } },
+  '2026-10': { income: { w: 1800 } },
+  '2026-11': { income: { w: 1500, me: 4500 }, bills: { elec: 260 } },
+};
+
+test('fixed income uses its usual amount unless the month is overridden', () => {
+  assert.deepEqual(incomeForMonth(me, '2026-12', months), { value: 4200, isEstimate: false, entered: false });
+  assert.equal(incomeForMonth(me, '2026-11', months).value, 4500);
+});
+
+test('variable income: entered value wins, otherwise recent average as an estimate', () => {
+  assert.equal(incomeForMonth(wife, '2026-10', months).value, 1800);
+  const est = incomeForMonth(wife, '2026-12', months);
+  assert.equal(est.isEstimate, true);
+  assert.equal(est.value, 1500); // (1200+1800+1500)/3
+  // with no history, falls back to the usual amount
+  assert.equal(incomeForMonth(wife, '2026-12', {}).value, 1500);
+  // the estimate for a month only uses months before it
+  assert.equal(incomeForMonth(wife, '2026-10', { '2026-09': { income: { w: 1000 } }, '2026-11': { income: { w: 3000 } } }).value, 1000);
+});
+
+test('variableIncomeStats', () => {
+  assert.deepEqual(variableIncomeStats('w', months), { count: 3, avg: 1500, low: 1200, high: 1800 });
+  assert.equal(variableIncomeStats('x', months).avg, null);
+});
+
+test('monthSummary totals, bill overrides, loans and negative left over', () => {
+  const bills = [{ id: 'rent', amount: 1600 }, { id: 'elec', amount: 180 }];
+  const loans = [{ id: 't', payment: 465 }];
+  const nov = monthSummary({ incomes: [me, wife], bills, loanPayments: loans, monthKey: '2026-11', months });
+  assert.equal(nov.incomeTotal, 6000);
+  assert.equal(nov.billsTotal, 1860);
+  assert.equal(nov.loansTotal, 465);
+  assert.equal(nov.leftOver, 3675);
+  assert.equal(nov.estimated, false);
+  const dec = monthSummary({ incomes: [me, wife], bills, loanPayments: loans, monthKey: '2026-12', months });
+  assert.equal(dec.billsTotal, 1780);
+  assert.equal(dec.estimated, true);
+  const tight = monthSummary({ incomes: [me], bills: [{ id: 'r', amount: 5000 }], loanPayments: loans, monthKey: '2026-12', months: {} });
+  assert.equal(tight.leftOver, -1265);
+});
+
+test('shiftMonthKey crosses years', () => {
+  assert.equal(shiftMonthKey('2026-12', 1), '2027-01');
+  assert.equal(shiftMonthKey('2026-01', -1), '2025-12');
+});
