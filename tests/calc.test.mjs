@@ -1,0 +1,105 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { amortize, simulateDebts, payoffVsKeep, projectTarget } from '../calc.js';
+
+const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
+
+test('amortize matches a standard 60-month car loan', () => {
+  // $30,000 at 6% for 60 months -> payment 579.98, total interest ~4,799
+  const r = amortize(30000, 6, 579.98);
+  assert.equal(r.months, 60);
+  near(r.totalInterest, 4799, 2, 'interest');
+});
+
+test('amortize with 0% APR', () => {
+  const r = amortize(1200, 0, 100);
+  assert.equal(r.months, 12);
+  assert.equal(r.totalInterest, 0);
+});
+
+test('amortize detects a payment that never covers interest', () => {
+  const r = amortize(10000, 24, 150); // interest is 200/mo
+  assert.equal(r.feasible, false);
+});
+
+test('extra payments shorten the loan and cut interest', () => {
+  const base = amortize(30000, 6, 579.98);
+  const extra = amortize(30000, 6, 579.98, 200);
+  assert.ok(extra.months < base.months);
+  assert.ok(extra.totalInterest < base.totalInterest);
+});
+
+const loans = [
+  { id: 'card', name: 'Card', balance: 3000, apr: 22, payment: 100 },
+  { id: 'truck', name: 'Truck', balance: 18000, apr: 8, payment: 450 },
+  { id: 'small', name: 'Small', balance: 800, apr: 5, payment: 50 },
+];
+
+test('snowball pays the smallest balance first', () => {
+  const r = simulateDebts(loans, 300, 'snowball');
+  assert.equal(r.order[0].id, 'small');
+});
+
+test('avalanche pays the highest APR first and costs the least interest', () => {
+  const av = simulateDebts(loans, 300, 'avalanche');
+  const sb = simulateDebts(loans, 300, 'snowball');
+  const min = simulateDebts(loans, 300, 'minimum');
+  assert.equal(av.order[0].id, 'card');
+  assert.ok(av.totalInterest <= sb.totalInterest);
+  assert.ok(av.totalInterest < min.totalInterest);
+  assert.ok(av.months < min.months);
+});
+
+test('single loan with no extra matches amortize', () => {
+  const sim = simulateDebts([{ id: 'a', name: 'A', balance: 30000, apr: 6, payment: 579.98 }], 0, 'avalanche');
+  const am = amortize(30000, 6, 579.98);
+  assert.equal(sim.months, am.months);
+  near(sim.totalInterest, am.totalInterest, 0.05, 'interest');
+});
+
+test('payoffVsKeep: plenty of cash -> pay it off', () => {
+  const r = payoffVsKeep({
+    balance: 12000, apr: 7.5, payment: 400, insFull: 180, insLiability: 80,
+    cash: 40000, monthlyExpenses: 5000, efMonths: 3, savingsApy: 4,
+  });
+  assert.equal(r.tone, 'good');
+  assert.equal(r.insSavingsMonthly, 100);
+  assert.equal(r.freedMonthly, 500);
+  // first-year interest about 800 + 1200 insurance on 12k ≈ 16.7%
+  assert.ok(r.effectiveReturnPct > 15 && r.effectiveReturnPct < 18, String(r.effectiveReturnPct));
+  assert.equal(r.efShortfall, 0);
+});
+
+test('payoffVsKeep: payoff would drain emergency fund', () => {
+  const r = payoffVsKeep({
+    balance: 12000, apr: 7.5, payment: 400, insFull: 180, insLiability: 80,
+    cash: 20000, monthlyExpenses: 5000, efMonths: 3, savingsApy: 4,
+  });
+  assert.equal(r.tone, 'warning');
+  assert.equal(r.efShortfall, 7000);
+  assert.equal(r.monthsToRebuild, 14);
+  assert.equal(r.partial.lumpSum, 5000);
+  assert.ok(r.partial.interestSaved > 0);
+});
+
+test('payoffVsKeep: not enough cash', () => {
+  const r = payoffVsKeep({ balance: 12000, apr: 7.5, payment: 400, cash: 5000 });
+  assert.equal(r.tone, 'warning');
+  assert.ok(r.cashAfter < 0);
+});
+
+test('projectTarget on a steady climb', () => {
+  const day = 86400000;
+  const pts = [0, 1, 2, 3].map((i) => ({ t: i * 30 * day, v: 1000 + i * 500 }));
+  const r = projectTarget(pts, 4000);
+  assert.equal(r.status, 'ontrack');
+  near((r.date.getTime() - pts[3].t) / day, 90, 1, 'days to target');
+});
+
+test('projectTarget detects going the wrong way and paid-off debt', () => {
+  const day = 86400000;
+  const down = [0, 1, 2].map((i) => ({ t: i * 30 * day, v: 1000 - i * 100 }));
+  assert.equal(projectTarget(down, 5000).status, 'offtrack');
+  assert.equal(projectTarget([{ t: 0, v: 0 }], 0).status, 'done');
+  assert.equal(projectTarget(down, 0).status, 'ontrack');
+});
